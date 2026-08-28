@@ -1,415 +1,361 @@
-# El pipeline en detalle
+# Guía de comandos para cerrar todos los `[PENDIENTE]` del artículo
 
-Documento de referencia. Para ejecutar, `INICIO_RAPIDO.md`.
+Base: `LSTM_Optimizado_v2_8.ipynb`. Todo lo nuevo va en celdas al final del notebook
+(Secciones 21–27). Los CSV que se generan alimentan `fill_tex.py` (Sección 27), que
+reemplaza las celdas `[XX]` del `.tex`.
 
 ---
 
-## Visión general
+## 0. Entorno (terminal, una sola vez)
 
+```bash
+# Entorno limpio
+python -m venv .venv && source .venv/bin/activate
+pip install "numpy<2" pandas scipy scikit-learn mne tensorflow joblib tqdm matplotlib \
+            xgboost imbalanced-learn lime seaborn pydot graphviz
+
+# Rutas (o edítalas en la Sección 0 del notebook)
+export CHBMIT_SUMMARY_CSV=/home/gnossienness/Documents/final_csv/dataset_summary.csv
+export CHBMIT_OUTPUT_DIR=/home/gnossienness/Documents/JovenInv/Proyecto/output_1
+
+# Correr el notebook como script en background (recomendado para LOPO)
+jupyter nbconvert --to script LSTM_Optimizado_v2_8.ipynb
+nohup python LSTM_Optimizado_v2_8.py > lopo.log 2>&1 &
+tail -f lopo.log
 ```
-   EDF (~40 GB)              features.npy (~1.9 GB)         lotes (10 MB)
-        │                            │                            │
-  ┌─────┴──────┐            ┌────────┴────────┐          ┌────────┴────────┐
-  │ ETAPA 1    │            │ ETAPA 2         │          │ ETAPA 3         │
-  │ extract    │───────────▶│ dataset         │─────────▶│ train           │
-  │            │            │                 │          │                 │
-  │ · memmap   │            │ · sliding view  │          │ · LOSO anidada  │
-  │ · float32  │            │ · 0 bytes extra │          │ · umbral en VAL │
-  │ · trozos   │            │ · normalización │          │ · MC Dropout    │
-  │ 200 MB/proc│            │                 │          │ ~lote           │
-  └────────────┘            └─────────────────┘          └────────┬────────┘
-   UNA sola vez              cambiar SOP/arch                     │
-                             no relee ningún EDF          ┌───────┴────────┐
-                                                          │ ETAPA 4        │
-                                                          │ diagnose+report│
-                                                          └────────────────┘
+
+Antes de nada, corre la **Sección 20** (checks sintéticos) y verifica que no lance excepciones.
+
+---
+
+## 1. Cachear features de TODOS los pacientes (una vez)
+
+En la Sección 0: `USE_FEATURE_CACHE = True`, `COMPUTE_CONNECTIVITY = False` (si quieres
+la versión rápida; ponlo en `True` solo si vas a reportar conectividad).
+
+```python
+# Celda nueva: pre-cachear todo (puede correr de noche)
+all_patients = sorted(df_window['patient'].unique().tolist())
+_ = load_dataset_multi_patient(df_window, all_patients, test_frac=0.0)
+print("Cache listo en", FEATURE_CACHE_DIR)
 ```
 
-La separación en etapas no es estética: la etapa 1 es la única que toca los EDF.
-Después de ejecutarla una vez, cambiar la ventana preictal, la arquitectura o el
-umbral cuesta minutos en vez de horas.
+Con esto, todos los folds de LOPO, sweeps y baselines leen `.npz` en segundos.
+
+Para la **Tabla de casos incluidos** (`tab:dataset`):
+
+```python
+resumen = (df_window.assign(n_sz=df_window['seizure_start_times']
+                              .apply(lambda s: len(eval(s)) if isinstance(s, str) and s.startswith('[') else 0))
+           .groupby('patient').agg(archivos=('path','count'), crisis=('n_sz','sum')))
+resumen.to_csv(os.path.join(OUTPUT_DIR, 'tabla_dataset.csv'))
+print(resumen, resumen.sum())
+```
+(Las horas por paciente: suma de `len(features)*WINDOW_SEC/3600` por archivo; agrégalo
+dentro de `_process_one_row` si lo quieres exacto.)
 
 ---
 
-## Etapa 0 — Metadatos (`source/chbmit_meta.py`)
+## 2. Modo A (chb01) → celdas de las Tablas chb01
 
-**Entrada**: `dataset_summary.csv` (o los `chbXX-summary.txt` si existen).
-**Salida**: `records.csv`, `seizures.csv` con un **eje temporal global por paciente**.
+Sección 19, Modo A, ya imprime todo lo que falta:
 
-### Por qué un eje global
+```python
+DEBUG_PATIENT = 'chb01'
+RUN_DEBUG_SINGLE_PATIENT = True
+RUN_SWEEPS = True        # regenera fig6 (dropout) y fig7 (arquitectura)
+```
 
-Con una ventana preictal de 30 min y archivos de 1 h, el preictal de una crisis
-que ocurre en el minuto 10 de `chb01_21.edf` cae **dentro del archivo anterior**.
-Un pipeline que etiqueta archivo por archivo pierde esos segmentos, o peor, los
-etiqueta como interictal y enseña al modelo a llamarles negativos.
+Copia del output:
+- `evt_debug['sensitivity_event']`, `n_detected/n_events` → Sensibilidad por evento
+- `evt_debug['fpr_per_hour']` → FPR/h
+- `lt.mean(), lt.min(), lt.max()` → Tiempo de anticipación
+- `ece_debug` → ECE
+- `(std_preds > THRESHOLD_UNC).sum() / len(std_preds)` → inciertas
 
-Cada registro recibe un `t_start` absoluto en segundos desde la primera grabación
-del paciente. Las crisis se expresan en ese mismo eje.
-
-### Lo que resuelve el parser
-
-| Problema | Solución |
-|---|---|
-| El CSV no está en orden cronológico | Reordena por número de archivo (`chb11_07` antes que `chb11_16`) |
-| Horas de pared que cruzan medianoche | Detecta el salto hacia atrás y suma 24 h |
-| Horas tipo `24:07:07` (válidas en CHB-MIT) | Parser propio, no `datetime.time` |
-| Duraciones inconsistentes en el summary | Lee la cabecera del EDF real (256 bytes, instantáneo) |
-| Huecos de grabación de horas | `gap_before` por registro; no cuentan en el denominador de la FPR |
+Repite con `DEBUG_PATIENT = 'chb23'` y `'chb07'` para la Tabla de casos ilustrativos.
 
 ---
 
-## Etapa 1 — Extracción (`source/stages/extract.py`)
+## 3. Sección 21 — Métricas que faltan (AUC‑PR, refractario, Schelter)
 
-**Entrada**: EDF. **Salida**: `chbXX.npy` (float32, memmap) + `chbXX_index.csv`.
+```python
+from sklearn.metrics import average_precision_score
+from scipy.stats import binom
 
-### Lectura de EDF sin MNE (`source/edf_io.py`)
+REFRACTORY_SEC = 30   # alarmas dentro de 30 s cuentan como una sola
 
-`mne.io.read_raw_edf(preload=True)` carga el archivo completo, todos los canales,
-en float64. Un registro de 4 h son 2.7 GB antes de extraer una sola feature.
+def apply_refractory(y_pred, t_abs_sec, file_id_seq, refractory_sec=REFRACTORY_SEC):
+    '''Deja solo la primera alarma de cada ráfaga (por archivo).'''
+    y_out = y_pred.copy()
+    for fid in np.unique(file_id_seq):
+        idx = np.where(file_id_seq == fid)[0]
+        last_alarm = -np.inf
+        for i in idx:
+            if y_pred[i] == 1:
+                if t_abs_sec[i] - last_alarm < refractory_sec:
+                    y_out[i] = 0
+                else:
+                    last_alarm = t_abs_sec[i]
+    return y_out
 
-El lector propio:
-- mapea el archivo a disco (`np.memmap`), no lo copia a RAM;
-- devuelve solo los 18 canales del montaje;
-- convierte a float32 (mitad de memoria; el ADC original es de 16 bits);
-- entrega la señal en trozos de 10 min con **11 MB de pico**, sea el archivo de
-  1 h o de 4.
+def schelter_critical_sensitivity(fpr_per_hour, sop_sec, n_events, alpha=0.05):
+    '''Sensibilidad mínima que un predictor aleatorio con la misma FPR
+    NO alcanzaría con prob. 1-alpha (Schelter et al. 2006).'''
+    p_rand = 1 - np.exp(-fpr_per_hour * sop_sec / 3600.0)
+    k = np.arange(n_events + 1)
+    tail = binom.sf(k - 1, n_events, p_rand)          # P(X >= k)
+    k_crit = k[tail < alpha].min() if (tail < alpha).any() else n_events + 1
+    return k_crit / n_events, p_rand
 
-### Montaje de 18 canales
+# Ejemplo sobre el Modo A:
+auc_pr = average_precision_score(y_test_pred_seq, mean_preds)
+y_pred_ref = apply_refractory(y_pred_all, t_test_seq, fid_test)
+evt_ref = event_level_metrics(y_pred_ref, t_test_seq, fid_test,
+                              seizure_windows_debug, horizon_sec=PRE_ICTAL_SEC)
+s_crit, p_rand = schelter_critical_sensitivity(evt_ref['fpr_per_hour'],
+                                               PRE_ICTAL_SEC, evt_ref['n_events'])
+print(f"AUC-PR={auc_pr:.3f} | FPR/h(refract)={evt_ref['fpr_per_hour']:.3f} | "
+      f"Sens.evento={evt_ref['sensitivity_event']:.2f} | S_crit={s_crit:.2f}")
+```
 
-CHB-MIT no es consistente: hay registros con 23, 24 o 26 canales, con `T8-P8`
-duplicado y montajes que cambian a mitad de paciente. Fijar un subconjunto común
-es lo que permite que un mismo vector de features signifique lo mismo en todos
-los archivos. Los registros incompletos se saltan y se reportan.
+Añade `auc_pr`, `fpr_refract` y `s_crit` al diccionario `row` dentro de `run_lopo_cv`
+para que salgan en `lopo_results.csv`.
 
-### Filtrado
+---
 
-Notch a 60 Hz (red eléctrica de Boston) + paso banda 0.5-120 Hz, con
-`sosfiltfilt` (fase cero). Que sea de fase cero importa: un filtro causal
-desplazaría el onset en el tiempo y sesgaría las etiquetas.
+## 4. Sección 22 — Tarea de DETECCIÓN con el mismo pipeline
 
-Cada trozo se lee con **10 s de margen a cada lado** y se recorta después, para
-que el filtro nunca vea un borde artificial. Verificado en tests: procesar por
-trozos da exactamente el mismo resultado que procesar el archivo entero.
+El notebook v2_8 está escrito para anticipación (ictal se descarta). Para detección
+basta un interruptor de etiquetas:
 
-### Ventaneo
+```python
+TASK = 'detection'   # o 'prediction'
 
-5 s sin solape (Tsiouris et al. 2018). `sliding_window_view` genera las ventanas
-como **vista con strides**, sin copiar datos.
+def relabel_for_task(labels, task=TASK):
+    lab = labels.copy()
+    if task == 'detection':
+        lab[lab == 2] = 1          # ictal -> positivo
+        lab[lab == -1] = 0         # zona SPH -> negativo
+        lab[(labels == 1)] = 0     # preictal -> negativo
+    return lab
 
-### Las 662 features
+# Parchea create_labels_3class para que devuelva la versión de la tarea activa
+_orig_create_labels = create_labels_3class
+def create_labels_3class(n, starts, ends, **kw):
+    return relabel_for_task(_orig_create_labels(n, starts, ends, **kw))
+```
+Con `TASK='detection'`, `event_level_metrics(..., horizon_sec=...)` mide latencia
+en vez de anticipación si le pasas la ventana ictal como "zona objetivo"; lo más
+simple: `horizon_sec=0` y calcula la latencia como `first_fire_t - onset` dentro
+de `[onset, offset]` (cambia el signo en `lead_times.append`).
 
-| Familia | Nº | Contenido |
+Corre el LOPO dos veces: una con `TASK='prediction'` → `lopo_results_pred.csv`,
+otra con `TASK='detection'` → `lopo_results_det.csv`.
+
+---
+
+## 5. Sección 23 — Baselines SVM / Árbol / XGBoost en las MISMAS particiones
+
+```python
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
+from xgboost import XGBClassifier
+from sklearn.model_selection import GridSearchCV, PredefinedSplit
+
+def flatten_sequences(X_seq):
+    '''(n, L, F) -> (n, F): usa la última ventana (misma etiqueta) + media temporal.'''
+    return np.concatenate([X_seq[:, -1, :], X_seq.mean(axis=1)], axis=1)
+
+def baseline_models(n_pos, n_neg):
+    return {
+        'svm': SVC(kernel='rbf', C=10, gamma='scale', class_weight='balanced',
+                   probability=True, random_state=SEED),
+        'tree': DecisionTreeClassifier(max_depth=8, min_samples_leaf=20,
+                                       class_weight='balanced', random_state=SEED),
+        'xgb': XGBClassifier(n_estimators=300, max_depth=6, learning_rate=0.05,
+                             subsample=0.8, colsample_bytree=0.8,
+                             scale_pos_weight=n_neg / max(n_pos, 1),
+                             eval_metric='aucpr', random_state=SEED, n_jobs=-1),
+    }
+
+def run_lopo_baselines(df_window, patients):
+    rows = []
+    for train_p, held in leave_one_patient_out_splits(patients):
+        (Xtr_f, ytr_f, ttr_f, _, _), _ = load_dataset_multi_patient(df_window, train_p, test_frac=0.0)
+        _, (Xte_f, yte_f, tte_f, _, szte_f) = load_dataset_multi_patient(df_window, [held], test_frac=1.0)
+        Xtr, ytr, _, _ = create_sequences_undersampled(Xtr_f, ytr_f, ttr_f, ratio=UNDERSAMPLE_RATIO)
+        Xte, yte, tte, fte = create_sequences_per_file(Xte_f, yte_f, tte_f)
+        mask = np.isin(yte, [0, 1]); Xte, yte, tte, fte = Xte[mask], yte[mask], tte[mask], fte[mask]
+        scaler = StandardScaler().fit(flatten_sequences(Xtr))
+        Ftr, Fte = scaler.transform(flatten_sequences(Xtr)), scaler.transform(flatten_sequences(Xte))
+        sw = build_seizure_windows_dict(szte_f)
+        for name, m in baseline_models((ytr==1).sum(), (ytr==0).sum()).items():
+            m.fit(Ftr, ytr)
+            p = m.predict_proba(Fte)[:, 1]
+            yp = apply_refractory((p > 0.5).astype(int), tte, fte)
+            evt = event_level_metrics(yp, tte, fte, sw, horizon_sec=PRE_ICTAL_SEC)
+            rows.append(dict(model=name, held_out_patient=held,
+                             auc=roc_auc_score(yte, p), auc_pr=average_precision_score(yte, p),
+                             precision=precision_score(yte, yp, zero_division=0),
+                             recall=recall_score(yte, yp, zero_division=0),
+                             accuracy=accuracy_score(yte, yp),
+                             sensitivity_event=evt['sensitivity_event'],
+                             fpr_per_hour=evt['fpr_per_hour'],
+                             mean_lead_time_sec=np.mean(evt['lead_times_sec']) if evt['lead_times_sec'] else np.nan))
+            print(name, held, rows[-1])
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(OUTPUT_DIR, f'baselines_lopo_{TASK}.csv'), index=False)
+    return df
+
+df_base = run_lopo_baselines(df_window, all_patients)
+```
+
+Para la partición **intra‑paciente** (Tabla de comparación 80/20) usa el mismo bucle
+pero con `load_dataset_multi_patient(df_window, [p], test_frac=0.2)` por paciente.
+
+---
+
+## 6. Sección 24 — Modo B LOPO (3 semillas)
+
+```python
+RUN_FULL_LOPO = True
+SEEDS = [42, 7, 2024]
+dfs = []
+for s in SEEDS:
+    np.random.seed(s); tf.random.set_seed(s)
+    df_s = run_lopo_cv(df_window, all_patients, layer_sizes=[128, 64, 32],
+                       dropout_rate=BEST_DROPOUT, epochs=30, batch_size=32)
+    df_s['seed'] = s; dfs.append(df_s)
+df_lopo = pd.concat(dfs)
+df_lopo.to_csv(os.path.join(OUTPUT_DIR, f'lopo_results_{TASK}.csv'), index=False)
+df_lopo.groupby('held_out_patient').mean(numeric_only=True).agg(['mean', 'std']).round(3)
+```
+Si el tiempo no alcanza: 1 semilla para LOPO completo y 3 semillas solo para el modelo
+final intra‑paciente, y decláralo en "Análisis estadístico".
+
+---
+
+## 7. Sección 25 — Estadística, ablación, interpretabilidad
+
+```python
+from scipy.stats import wilcoxon
+from statsmodels.stats.multitest import multipletests   # pip install statsmodels
+
+def compare_models(df_lstm, df_base, metric='auc_pr'):
+    a = df_lstm.groupby('held_out_patient')[metric].mean()
+    pvals, names = [], []
+    for name, g in df_base.groupby('model'):
+        b = g.set_index('held_out_patient')[metric].reindex(a.index)
+        stat, p = wilcoxon(a, b); pvals.append(p); names.append(name)
+        z = abs(stat); print(f"LSTM vs {name}: p={p:.4f}  r={z/np.sqrt(len(a)):.2f}")
+    print("Holm:", dict(zip(names, multipletests(pvals, method='holm')[1].round(4))))
+
+# Ablación: reduce columnas de features antes de escalar (índices según tu extract_features)
+FEATURE_GROUPS = {'amplitud': slice(0, 69), 'temporal': slice(0, 138),
+                  'espectral': slice(0, 230), 'completo': slice(0, 276)}
+# -> corre Modo A/LOPO con X[..., FEATURE_GROUPS[g]] para cada g y guarda auc_pr, sens_event
+
+# Oclusión por canal (fig13b)
+N_CH, F_PER_CH = 23, 12
+def channel_occlusion(model, X, y, T=10):
+    base = roc_auc_score(y, mc_predict(model, X, T=T)[0]); drops = []
+    for ch in range(N_CH):
+        Xo = X.copy(); Xo[..., ch*F_PER_CH:(ch+1)*F_PER_CH] = 0
+        drops.append(base - roc_auc_score(y, mc_predict(model, Xo, T=T)[0]))
+    return np.array(drops)
+
+# LIME (fig13a)
+import lime.lime_tabular as lt
+Xflat = X_test_pred_seq_s.reshape(len(X_test_pred_seq_s), -1)
+explainer = lt.LimeTabularExplainer(X_train_seq_s.reshape(len(X_train_seq_s), -1),
+                                    mode='classification', feature_names=[f'f{i}' for i in range(Xflat.shape[1])])
+predict_fn = lambda Z: np.c_[1-mc_predict(model, Z.reshape(-1, SEQ_LEN, 276), T=5)[0],
+                             mc_predict(model, Z.reshape(-1, SEQ_LEN, 276), T=5)[0]]
+i = np.where(y_test_pred_seq == 1)[0][0]
+exp = explainer.explain_instance(Xflat[i], predict_fn, num_features=10)
+exp.as_pyplot_figure(); plt.savefig(os.path.join(OUTPUT_DIR, 'fig13a_lime.png'), dpi=150)
+```
+
+---
+
+## 8. Sección 26 — Figuras
+
+```python
+# fig10: arquitectura
+tf.keras.utils.plot_model(model, to_file=os.path.join(OUTPUT_DIR,'fig10_lstm_architecture.png'),
+                          show_shapes=True, dpi=150)
+# fig11: boxplot AUC por paciente y modelo
+import seaborn as sns
+allres = pd.concat([df_lopo.assign(model='lstm'), df_base])
+sns.boxplot(data=allres, x='model', y='auc'); sns.stripplot(data=allres, x='model', y='auc', color='k', size=3)
+plt.savefig(os.path.join(OUTPUT_DIR,'fig11_boxplot_auc_por_paciente.png'), dpi=150, bbox_inches='tight')
+# fig12: ya la hace plot_lopo_results(df_lopo) -> lopo_results.png
+# fig13b: barras de channel_occlusion
+```
+`fig0_pipeline.png`: hazlo en draw.io con los 7 bloques del pie de figura (no hay código).
+
+---
+
+## 9. Sección 27 — Rellenar el .tex y compilar
+
+`fill_tex.py` (guárdalo junto al .tex):
+
+```python
+import pandas as pd, re, sys
+OUT = sys.argv[1]            # OUTPUT_DIR
+tex = open('articulo_epilepsia_v2_complementado.tex', encoding='utf8').read()
+
+def ms(df, col): return f"{df[col].mean():.3f}$\\pm${df[col].std():.3f}"
+pred = pd.read_csv(f'{OUT}/lopo_results_prediction.csv')
+det  = pd.read_csv(f'{OUT}/lopo_results_detection.csv')
+base = pd.read_csv(f'{OUT}/baselines_lopo_detection.csv')
+
+# Diccionario clave -> valor; las claves las pones tú en el .tex como [XX:auc_lstm_det] etc.
+vals = {
+  'n_pac': str(det.held_out_patient.nunique()),
+  'auc_lstm_det': ms(det, 'auc'), 'aucpr_lstm_det': ms(det, 'auc_pr'),
+  'sev_lstm_det': ms(det, 'sensitivity_event'), 'fpr_lstm_det': ms(det, 'fpr_per_hour'),
+  'auc_lstm_pred': ms(pred, 'auc'), 'sev_lstm_pred': ms(pred, 'sensitivity_event'),
+  'fpr_lstm_pred': ms(pred, 'fpr_per_hour'), 'lead_pred': f"{pred.mean_lead_time_sec.mean():.1f}",
+}
+for m in ['svm', 'tree', 'xgb']:
+    g = base[base.model == m]
+    for c in ['auc', 'auc_pr', 'precision', 'recall', 'accuracy', 'sensitivity_event', 'fpr_per_hour']:
+        vals[f'{c}_{m}_det'] = ms(g, c)
+
+for k, v in vals.items():
+    tex = tex.replace(f'[XX:{k}]', v)
+open('articulo_final.tex', 'w', encoding='utf8').write(tex)
+print("Sin resolver:", set(re.findall(r'\[XX:?[a-z_]*\]', tex)))
+```
+
+Antes de correrlo, renombra en el `.tex` cada `[XX]` a una clave (`[XX:auc_lstm_det]`, …)
+para que el script sepa dónde va cada número. Luego:
+
+```bash
+python fill_tex.py $CHBMIT_OUTPUT_DIR
+# Ocultar notas para el envío
+sed -i 's/^\\newcommand{\\rev}.*/\\newcommand{\\rev}[1]{}/; s/^\\newcommand{\\todo}.*/\\newcommand{\\todo}[1]{}/' articulo_final.tex
+pdflatex articulo_final.tex && bibtex articulo_final 2>/dev/null; pdflatex articulo_final.tex && pdflatex articulo_final.tex
+grep -n "XX" articulo_final.tex        # debe salir vacío
+```
+
+---
+
+## Checklist final
+
+| Item pendiente | Sección | Salida |
 |---|---|---|
-| Tiempo | 144 | media, varianza, asimetría, curtosis, cruces por cero, pico-a-pico, área, tiempo de decorrelación |
-| Espectro | 162 | log-energía total, % en δ/θ/α/β/γ1/γ2, frecuencia de borde espectral 95 %, entropía espectral |
-| Wavelet | 144 | log-energía de 7 detalles db4 + aproximación |
-| Conectividad | 153 | máx. \|correlación cruzada\| con desfase, por par de canales |
-| Grafo | 59 | fuerza, clustering (Onnela), excentricidad por nodo; camino característico, eficiencia global, diámetro, radio, clustering medio |
-
-**Todo opera sobre lotes**: `(B, C, W) → (B, F)`. Ni un bucle de Python por
-ventana ni por canal.
-
-Trucos que se reutilizan entre familias:
-
-- Una sola rFFT por lote sirve para energía total, bandas, SEF95 y entropía. El
-  planteamiento habitual llama a `welch` una vez por ventana × canal × banda:
-  para CHB-MIT completo son ~63 millones de llamadas.
-- **El tensor de correlaciones cruzadas por desfase da la autocorrelación gratis**:
-  es su diagonal. De ahí sale el tiempo de decorrelación sin coste extra.
-- La matriz de correlación máxima es a la vez feature bivariada (153 pares) y
-  matriz de adyacencia del grafo.
-- Conectividad sobre señal decimada a 64 Hz, recorriendo los desfases como
-  productos matriciales (BLAS) en vez de 153 FFT independientes: ~16× más barato.
-- DWT con vista deslizante + producto matricial: calcula solo las muestras que
-  sobreviven al submuestreo, la mitad que `lfilter`.
-- Momentos estadísticos con `einsum`, sin materializar `x**3` ni `x**4` (dos
-  arrays temporales de ~66 MB cada uno por lote de 1 h).
-
-**Coste medido sobre datos reales**: 1.3 s por hora de EEG, un proceso, portátil
-moderno. CHB-MIT completo con 6 procesos: menos de 10 min. Salida: 1.9 MB/hora.
-
----
-
-## Etapa 2 — Etiquetado y datos (`source/labeling.py`, `source/dataset.py`)
-
-### La línea de tiempo del problema
-
-```
-... interictal ...| SOP (preictal) | SPH |  ICTAL  | postictal | ... interictal
-                  |<-- --pre-ictal -->|<-sph->|
-                                          ^
-                                     onset real
-```
-
-- **SPH** (`--sph`, por defecto 300 s): margen que se **excluye**. Sin él, el
-  modelo aprende los cambios que ya son el comienzo de la crisis: eso es
-  detección, no predicción, y una alarma 10 s antes no sirve clínicamente.
-- **SOP** (`--pre-ictal`, por defecto 1800 s): la clase positiva.
-- **Postictal**: 1 h tras el offset, descartada.
-- **Interictal**: ≥ 4 h de cualquier crisis. Lo que queda en medio se descarta;
-  meterlo en la clase negativa enseñaría al modelo a ignorar la transición.
-
-### Crisis líder
-
-Una crisis a menos de 30 min de la anterior tiene su preictal dentro del
-ictal/postictal previo. Contarla como predicha infla la sensibilidad. Solo las
-líder cuentan.
-
-### Validación leave-one-seizure-out anidada
-
-```
-fold k:  TEST  = crisis k
-         VAL   = crisis (k+1) mod N      → early stopping + umbral de alarma
-         TRAIN = las N-2 restantes
-```
-
-El umbral se fija **con la crisis de validación** y se aplica tal cual a test.
-Es lo único que hace que el número final estime lo que pasaría con una crisis
-futura. Requiere ≥ 3 crisis líder.
-
-`check_no_leakage()` falla ruidosamente si un fold comparte ventanas.
-
-### Secuencias sin copiar datos
-
-Materializar `(n_secuencias, 30, 662)` para un paciente de 100 h son **5.7 GB**.
-Con `sliding_window_view` el coste es cero (las secuencias k y k+1 comparten 29
-de sus 30 pasos) y solo se copia el lote en curso: **10 MB**. Verificado con
-`tracemalloc` en los tests.
-
-Las secuencias **nunca cruzan límites de archivo**: pegar el final de un
-registro con el principio del siguiente crea una trayectoria que no existió.
-
-### Normalización
-
-| Modo | Qué hace | Cuándo |
-|---|---|---|
-| `global` | Mediana/IQR ajustadas **solo con el train del fold** | Por defecto |
-| `per-file` | Mediana/IQR del **propio archivo** de cada ventana | Cuando `diagnose` detecta confound |
-
-Mediana/IQR en vez de media/desviación: un artefacto de electrodo de 10.000 µV
-destroza un z-score y la mediana ni se entera.
-
----
-
-## Etapa 3 — Modelo (`source/model.py`)
-
-```
-Entrada (30 pasos, 662 features)
-   │
-   ├─ Dense(128) por paso temporal + LayerNorm        ← un solo matmul
-   │
-   ├─ Conv1D causal dilatada ×2 (d=1, d=2)            ← patrones locales
-   │
-   ├─ LSTM(128) → residual → LSTM(64)                 ← kernel cuDNN
-   │
-   ├─ Atención multi-cabeza + pooling ponderado       ← qué instantes importan
-   │     ⊕ último paso
-   │
-   └─ Dense(64) → Dropout(MC) → sigmoid
-```
-
-| Pieza | Por qué |
-|---|---|
-| **Proyección Dense** | Con 662 entradas, una LSTM de 128 tendría 405 k parámetros y un matmul de 662×512 en **cada uno de los 30 pasos**. La recurrencia es secuencial: ese coste se paga 30 veces. La proyección lo deja en 131 k y se ejecuta como un único matmul. Además actúa como selección de features aprendida. |
-| **Conv causal dilatada** | Captura cambios bruscos entre ventanas contiguas mucho más barato que la LSTM. `padding='causal'` garantiza que la salida en *t* solo depende de *t* y anteriores: es lo que hace el modelo utilizable en tiempo real. |
-| **Residual** | Con 2-3 capas apiladas el gradiente se degrada. |
-| **Atención** | La mejora que más cambia el resultado. Una LSTM normal entrega solo su último estado: 150 s comprimidos en un vector donde el final pesa mucho más. La atención aprende **qué instantes importan**, y la transición preictal no ocurre a ritmo fijo. |
-| **MC Dropout** | Dropout activo en inferencia, T pasadas. La media es la predicción; la desviación mide la confianza. Una probabilidad de 0.6 con sd 0.02 y otra de 0.6 con sd 0.25 no son lo mismo, y sin esto se ven iguales. |
-| **cuDNN** | `recurrent_dropout=0`, `tanh`, `sigmoid`, `unroll=False`. Incumplir cualquiera desactiva el kernel fusionado **en silencio**: 5-10× más lento en GPU, sin aviso. |
-
-### Presets (`--arch`)
-
-| | conv | LSTM | atención | parámetros |
-|---|---|---|---|---|
-| `small` | no | 64, 32 | no | ~100 k |
-| `base` | no | 128, 64 | 4 cabezas | ~350 k |
-| `attention` | sí | 128, 64 | 4 cabezas | ~500 k |
-| `deep` | sí | 256, 128, 64 | 8 cabezas | ~1.5 M |
-
-Con validación honesta el número de ejemplos independientes es el número de
-crisis del paciente (3-20). `deep` sobreajusta con facilidad; empieza por
-`attention`.
-
-### Desbalance
-
-Un solo mecanismo: pesos por muestra en el generador, **no** `class_weight` en
-`fit()` (Keras 3 lo rechaza con `tf.data.Dataset`). O focal loss, nunca ambos.
-
-### Métrica vigilada: AUPRC
-
-Con 1 positivo por cada 20-100 negativos, la accuracy de un modelo que siempre
-dice "interictal" ya es del 95-99 %, y el AUC-ROC también se ve optimista. El
-AUPRC sí se degrada cuando falla la clase rara.
-
----
-
-## Etapa 3b — De probabilidades a alarmas (`source/postproc.py`)
-
-Un sistema de predicción no clasifica ventanas: **emite alarmas**. Dos modelos
-con la misma accuracy pueden ser radicalmente distintos: uno reparte sus falsos
-positivos (24 alarmas al día, inutilizable) y el otro los agrupa (1 al día).
-
-```
-probabilidad → media móvil causal → regla "k de n" → periodo refractario → alarma
-```
-
-- **Media móvil causal**: solo mira al pasado. Un filtro centrado usaría valores
-  futuros y adelantaría artificialmente las alarmas.
-- **Regla k de n**: exige k de las últimas n ventanas por encima del umbral.
-  Filtra los picos aislados, que en EEG casi siempre son artefactos.
-- **Periodo refractario**: impide contar como 50 falsas alarmas lo que es un
-  único episodio sostenido.
-
-### Métricas de evento
-
-| Métrica | Definición |
-|---|---|
-| Sensibilidad | % de crisis líder con alarma dentro de su SOP |
-| FPR/h | Falsas alarmas por hora de interictal **grabado** |
-| Tiempo en alarma | Fracción del tiempo bajo aviso |
-| Anticipación | Segundos entre la primera alarma y el onset |
-| **p-valor** | Contra un predictor aleatorio con la **misma** FPR (Schelter et al.) |
-
-El p-valor es el que impide engañarse: una sensibilidad del 100 % disparando
-cada 12 min no demuestra nada, y el p-valor lo dice.
-
----
-
-## Etapa 4 — Control negativo (`source/stages/diagnose.py`)
-
-**Un AUC de 1.000 no es un éxito, es un síntoma.** Con validación honesta lo
-publicable está entre 0.65 y 0.85.
-
-La causa habitual no es la validación cruzada:
-
-> El preictal de cada crisis vive en 1-2 archivos concretos. El interictal, por
-> definición (≥ 4 h de distancia), vive en archivos **completamente distintos**.
-
-Entre dos sesiones cambian cosas que no son fisiológicas: impedancia de
-electrodos, ganancia, hora del día. Si alguna deja huella, el clasificador separa
-las clases **reconociendo la grabación**. Leave-one-seizure-out no protege: al
-modelo le basta con aprender "así suenan los archivos cercanos a una crisis".
-
-### Las tres pruebas
-
-1. **AUC univariante**. Si una sola feature separa con AUC > 0.95, no hay patrón
-   temporal que aprender: hay un desplazamiento de línea base.
-2. **Solape de archivos**. Si cero archivos contienen ambas clases, "preictal" y
-   "archivo distinto" son la misma variable.
-3. **Control negativo** (el decisivo). Se **desplaza el patrón temporal real**
-   hacia zonas de puro interictal y se entrena el mismo clasificador. Cualquier
-   AUC por encima del azar ahí mide solo el confound.
-
-El desplazamiento temporal conserva agrupamiento, espaciado y estructura de
-archivo. Una versión anterior colocaba las crisis falsas al azar y no detectaba
-el caso realista (crisis agrupadas + deriva lenta).
-
-### Veredictos
-
-| | Significa |
-|---|---|
-| `confound total` | El control negativo iguala o supera al real: no queda nada |
-| `confound dominante` | > 50 % del rendimiento es espurio |
-| `confound parcial` | 20-50 % espurio |
-| `señal real` | < 20 % espurio |
-| `sin senal` | El AUC real ya está cerca del azar |
-
-### Validación del detector
-
-Contra confounds sintéticos con la respuesta conocida:
-
-| Escenario | AUC real | AUC falso | Veredicto |
-|---|---|---|---|
-| Señal preictal auténtica | 1.000 | 0.502 | señal real (0 %) |
-| Deriva + crisis agrupadas | 1.000 | 0.813 | **confound dominante (63 %)** |
-
-Ambos dan 1.000. Solo el control negativo los distingue.
-
-### La mitigación
-
-`--normalize per-file` resta la mediana/IQR de cada grabación a sus propias
-ventanas:
-
-| Escenario | Global | Por archivo |
-|---|---|---|
-| Señal preictal real | 1.000 | **0.970** — sobrevive |
-| Deriva de sesión pura | 1.000 | **0.525** — eliminada |
-| Deriva + señal real | 1.000 | **0.970** — rescata lo real |
-
-Dos advertencias: también atenúa señal real si el cambio preictal es un
-desplazamiento constante que ocupa gran parte del archivo, y no es causal. Un
-AUC que **cae** al normalizar no prueba que fuera falso; uno que **se mantiene**
-sí prueba que no era solo línea base.
-
----
-
-## Etapa 5 — Informe (`source/report.py`)
-
-`python main.py report` genera en `resultados/<run>/`:
-
-```
-informe.html      documento autocontenido (imágenes en base64)
-figuras/*.png     cada gráfica suelta, para un paper
-metricas.json     todos los números
-*.csv             tablas por paciente y por fold
-```
-
-| Gráfica | Qué responde |
-|---|---|
-| `traza_probabilidad` | **La principal.** Probabilidad en el tiempo con onset, SOP y alarmas. La única que distingue un modelo que se dispara *cuando toca* de otro que pasa el rato por encima del umbral. |
-| `sensibilidad_fpr` | Un punto por paciente. Revela si la media esconde que unos funcionan y otros no. |
-| `roc_pr` | Con clases desbalanceadas la PR es la informativa. |
-| `varianza_folds` | Con 3-7 crisis la media es frágil, y esto lo hace evidente. |
-| `incertidumbre` | MC Dropout: separa "0.6 seguro" de "0.6 porque no sé". |
-| `curvas_entrenamiento` | Sobreajuste. |
-| `diagnostico` | AUC real vs control negativo. La diagonal es la mala noticia. |
-
----
-
-## Sobre `--pre-ictal`
-
-`--pre-ictal` fija la clase positiva **en segundos**. Antes de entrenar,
-`check_preictal_viable()` comprueba tres cosas y aborta si alguna falla
-(`--force` para saltarlo):
-
-1. **¿Sigue siendo predicción?** Con `--pre-ictal 5` y el SPH por defecto de
-   300 s, la clase positiva queda en `[onset-305s, onset-300s)`: cinco segundos
-   situados **cinco minutos antes** del onset. Si querías los 5 s inmediatamente
-   previos, hace falta `--sph 0`, y entonces la tarea es **detección de onset**.
-2. **¿Caben secuencias?** Un preictal de 5 s es **una** ventana; una secuencia
-   son 30. En modo `homogeneous` no existiría ni una secuencia positiva. El modo
-   `last-window` lo resuelve (la etiqueta la da la última ventana) a costa de que
-   el contexto anterior sea interictal.
-3. **¿Hay ejemplos suficientes?** 7 crisis × 5 s = **35 segundos** de clase
-   positiva. Ninguna red aprende de eso.
-
-| `--pre-ictal` | Ventanas positivas (7 crisis) | Viable |
-|---|---|---|
-| 5 s | 7 | no |
-| 60 s | 84 | no |
-| 300 s | 420 | justo |
-| 900 s | 1.260 | sí |
-| 1800 s | 2.520 | sí (por defecto) |
-
----
-
-## Qué esperar
-
-El artículo de Tsiouris et al. (2018) reporta 100 % de sensibilidad con
-0.02-0.11 FP/h. **No es comparable**: barajan los segmentos EEG *antes* de la
-validación cruzada, así que segmentos de la misma crisis, separados por segundos,
-acaban unos en entrenamiento y otros en test. Los propios autores admiten en
-limitaciones que por eso no pueden calcular el tiempo de anticipación.
-
-Con leave-one-seizure-out, en CHB-MIT lo razonable es:
-
-| Métrica | Rango esperable |
-|---|---|
-| Sensibilidad de evento | 65-85 %, con varianza enorme entre pacientes |
-| FPR | 0.1-0.3 falsas alarmas/h |
-| Pacientes con p < 0.05 | aproximadamente la mitad |
-| AUC por ventana | 0.65-0.85 |
-
-Un paciente con 3 crisis y sensibilidad del 100 % significa "acertó 3 de 3": el
-intervalo de confianza va de 0.29 a 1.00. Por eso `per_fold.csv` guarda cada fold
-por separado y el resumen agrega ponderando por horas y crisis.
+| Tabla casos incluidos | 1 | `tabla_dataset.csv` |
+| Celdas chb01 / chb23 / chb07 | 2 + 3 | output Modo A |
+| Tabla comparación intra‑paciente | 5 (test_frac=0.2) | `baselines_intra_*.csv` |
+| Tablas LOPO (det + pred) | 4 + 5 + 6 | `lopo_results_*.csv`, `baselines_lopo_*.csv` |
+| S_crit, AUC‑PR, FPR con refractario | 3 | columnas nuevas en los CSV |
+| Wilcoxon + Holm | 7 | consola → párrafo Discusión |
+| Ablación | 7 | `ablation.csv` |
+| fig10, fig11, fig12, fig13 | 8 | PNG en OUTPUT_DIR |
+| fig0 pipeline | 8 | draw.io |
+| Verificar refs de la Tabla SOTA | manual | — |
+| Permiso figura Shoeb (fig5) | manual | email a autores/ICML |
+| Repo + Zenodo DOI | manual | URL |
